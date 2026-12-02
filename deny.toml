@@ -1,0 +1,45 @@
+# cargo-deny: licenses, advisories, duplicates, sources (PLAN §13)
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Every exception needs a reason and is listed in docs/security/advisory-exceptions.md.
+ignore = [
+  { id = "RUSTSEC-2023-0071", reason = "rsa (via webauthn-rs) is only used to verify RS256 passkey signatures with public keys; Marvin affects private-key operations. No fixed release usable by webauthn-rs 0.6 yet." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# The allowlist is kept even while no dependency uses a given license.
+unused-allowed-license = "allow"
+# All licenses must be compatible with AGPL-3.0-only.
+allow = [
+  "0BSD",
+  "AGPL-3.0-only",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# opngw's own crates in their repositories (tags pinned in Cargo.toml).
+[sources.allow-org]
+github = ["benouarets-dev"]

@@ -1,0 +1,11 @@
+/target/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/graphify-out/
+.DS_Store
+.env*
+!.env.example
+*.pem
+*.key
+*.p12

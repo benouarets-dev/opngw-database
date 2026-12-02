@@ -1,0 +1,37 @@
+[package]
+name = "opngw-database"
+description = "opngw SQLite databases: one writer per database, HTTP/JSON query API with limits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+opngw-storage.workspace = true
+ring.workspace = true
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+http-body-util.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

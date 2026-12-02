@@ -1,0 +1,3 @@
+# cargo-audit exceptions; keep in sync with deny.toml and docs/security/advisory-exceptions.md.
+[advisories]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0543"]
