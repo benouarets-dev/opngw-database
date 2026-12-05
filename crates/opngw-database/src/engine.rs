@@ -73,6 +73,10 @@ const PRAGMAS: [&str; 19] = [
     "table_xinfo",
 ];
 
+/// Virtual table modules a query may use (what Cloudflare D1 allows); every other module, such
+/// as `rtree`, stays refused.
+const VTAB_MODULES: [&str; 2] = ["fts5", "fts5vocab"];
+
 /// A bound parameter: JSON `null`, a boolean (stored as 0/1), a number, a string, or
 /// `{"blob": "<base64>"}`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -358,7 +362,15 @@ fn authorize(guard: &Guard, context: AuthContext<'_>) -> Authorization {
         {
             Some("loading extensions")
         }
-        AuthAction::CreateVtable { .. } | AuthAction::DropVtable { .. } => Some("virtual tables"),
+        // Full-text search as Cloudflare D1 offers it: FTS5 and its vocabulary tables. Their
+        // shadow tables are ordinary tables in the database file (backups, branches and WAL
+        // frames carry them like any other); defensive mode keeps them read-only to queries.
+        AuthAction::CreateVtable { module_name, .. }
+        | AuthAction::DropVtable { module_name, .. }
+            if !VTAB_MODULES.contains(&module_name.to_ascii_lowercase().as_str()) =>
+        {
+            Some("virtual tables other than fts5 and fts5vocab")
+        }
         // The temporary database has no size limit and lives as long as the connection.
         AuthAction::CreateTempTable { .. }
         | AuthAction::CreateTempIndex { .. }

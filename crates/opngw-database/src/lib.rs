@@ -1,5 +1,6 @@
 //! SQLite databases of a database node (M19, ADR-0064): one writer per database (WAL), an
-//! HTTP/JSON query API with bound parameters and transactional batches, and strict limits.
+//! HTTP/JSON query API with bound parameters and transactional batches, and strict limits; FTS5
+//! full-text search as in Cloudflare D1.
 
 pub mod backup;
 pub mod engine;
