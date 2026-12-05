@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use opngw_database::backup::{self, ObjectStore};
 use opngw_database::s3::{S3Config, S3Store};
-use opngw_database::{DatabaseSpec, Databases, Limits, Statement, token_hash};
+use opngw_database::{DatabaseSpec, Databases, Limits, Role, Statement, token_hash};
 use opngw_storage::{AccessKey, Bucket, Storage};
 use uuid::Uuid;
 
@@ -127,6 +127,8 @@ async fn databases_are_backed_up_to_the_object_storage() {
         token_hashes: vec![token_hash("t")],
         max_bytes: 1 << 30,
         restore: None,
+        role: Role::default(),
+        replication_token_hash: None,
     };
     let sql = |text: &str| {
         vec![Statement {

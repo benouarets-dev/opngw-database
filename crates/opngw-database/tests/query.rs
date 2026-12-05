@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use http_body_util::BodyExt as _;
-use opngw_database::{DatabaseSpec, Databases, Limits, router, token_hash};
+use opngw_database::{DatabaseSpec, Databases, Limits, Role, router, token_hash};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -31,6 +31,8 @@ async fn node(limits: Limits, max_bytes: u64) -> Node {
             token_hashes: vec![token_hash(TOKEN)],
             max_bytes,
             restore: None,
+            role: Role::default(),
+            replication_token_hash: None,
         }])
         .await;
     assert_eq!(failed, Vec::<Uuid>::new());

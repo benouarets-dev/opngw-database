@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use opngw_database::backup::{self, MemoryStore, ObjectStore};
-use opngw_database::{DatabaseSpec, Databases, Limits, Statement, token_hash};
+use opngw_database::{DatabaseSpec, Databases, Limits, Role, Statement, token_hash};
 use uuid::Uuid;
 
 fn spec(id: Uuid) -> DatabaseSpec {
@@ -15,6 +15,8 @@ fn spec(id: Uuid) -> DatabaseSpec {
         token_hashes: vec![token_hash("t")],
         max_bytes: 1 << 30,
         restore: None,
+        role: Role::default(),
+        replication_token_hash: None,
     }
 }
 

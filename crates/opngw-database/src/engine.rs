@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::log::{Bookmark, Log, Tracker};
+
 /// Limits of one database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -133,6 +135,15 @@ pub struct Meta {
     pub changes: u64,
     pub last_row_id: i64,
     pub duration_ms: u64,
+    /// Whether the primary ran the statement (`false` on a read replica, ADR-0125).
+    pub served_by_primary: bool,
+}
+
+/// What a batch returned, with the position of the state it saw (after a write: its commit).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    pub outcomes: Vec<Outcome>,
+    pub bookmark: Bookmark,
 }
 
 /// Why a batch failed (nothing of it was kept).
@@ -159,13 +170,14 @@ pub enum QueryError {
     /// The database is not available (closed, removed, I/O failure).
     #[error("the database is not available")]
     Unavailable,
+    /// A read replica cannot run the batch (it writes, or the replica lacks a table it uses);
+    /// the primary runs it instead (ADR-0125).
+    #[error("the batch needs the primary")]
+    ReadOnly,
 }
 
 enum Job {
-    Query(
-        Vec<Statement>,
-        oneshot::Sender<Result<Vec<Outcome>, QueryError>>,
-    ),
+    Query(Vec<Statement>, oneshot::Sender<Result<Answer, QueryError>>),
     /// Closes the connection, then answers; later requests fail as unavailable.
     Close(oneshot::Sender<()>),
 }
@@ -174,17 +186,19 @@ enum Job {
 #[derive(Debug, Clone)]
 pub struct Database {
     jobs: mpsc::Sender<Job>,
+    pub(crate) log: Arc<Log>,
+    pub(crate) path: PathBuf,
 }
 
 /// Shared between the connection's hooks and the worker.
 #[derive(Debug, Default)]
-struct Guard {
+pub(crate) struct Guard {
     /// The worker runs its own statements (transaction control).
-    internal: AtomicBool,
+    pub(crate) internal: AtomicBool,
     /// Deadline in nanoseconds since `start`.
-    deadline: AtomicU64,
+    pub(crate) deadline: AtomicU64,
     /// Why the authorizer refused the last statement.
-    denied: std::sync::Mutex<Option<String>>,
+    pub(crate) denied: std::sync::Mutex<Option<String>>,
 }
 
 impl Database {
@@ -200,35 +214,50 @@ impl Database {
         backup: Option<(uuid::Uuid, Arc<dyn crate::backup::ObjectStore>)>,
     ) -> Result<Self, String> {
         let guard = Arc::new(Guard::default());
-        let connection = connect(path, limits, &guard).map_err(|e| e.to_string())?;
-        let mut shipper = match backup {
-            Some((id, store)) => {
-                // Only opngw checkpoints, after the frames are queued for upload.
-                internal(&connection, &guard, "PRAGMA wal_autocheckpoint = 0")
-                    .map_err(|e| e.to_string())?;
-                Some(crate::backup::Shipper::new(id, path, store))
-            }
-            None => None,
-        };
+        let connection = connect(path, limits, &guard, false).map_err(|e| e.to_string())?;
+        // Only opngw checkpoints: when a generation starts (ADR-0067, ADR-0125).
+        internal(&connection, &guard, "PRAGMA wal_autocheckpoint = 0")
+            .map_err(|e| e.to_string())?;
+        // Past the authorizer, like the worker's own statements.
+        guard.internal.store(true, Ordering::Relaxed);
+        let page_size = connection.pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0));
+        guard.internal.store(false, Ordering::Relaxed);
+        let page_size = page_size.map_err(|e| e.to_string())?;
+        let shipper = backup.map(|(id, store)| crate::backup::Shipper::new(id, path, store));
+        let log = Arc::new(Log::default());
+        let mut tracker = Tracker::new(
+            path,
+            Arc::clone(&log),
+            usize::try_from(page_size).unwrap_or(4096),
+            shipper,
+        );
         let (jobs, mut queue) = mpsc::channel::<Job>(64);
         let name = path.display().to_string();
+        let worker_log = Arc::clone(&log);
         std::thread::Builder::new()
             .name("opngw-db".into())
             .spawn(move || {
                 let start = Instant::now();
-                if let Some(shipper) = &mut shipper {
-                    shipper.new_generation(|| checkpoint(&connection, &guard));
-                }
+                tracker.new_generation(|| checkpoint(&connection, &guard));
                 let mut closed = None;
                 while let Some(job) = queue.blocking_recv() {
                     match job {
                         Job::Query(statements, reply) => {
-                            let result = run(&connection, &guard, start, limits, &statements);
-                            if result.is_ok()
-                                && let Some(shipper) = &mut shipper
-                            {
-                                shipper.after_commit(|| checkpoint(&connection, &guard));
-                            }
+                            let result = run(
+                                &connection,
+                                &guard,
+                                start,
+                                limits,
+                                &statements,
+                                Mode::Primary,
+                            )
+                            .map(|outcomes| {
+                                tracker.after_commit(|| checkpoint(&connection, &guard));
+                                Answer {
+                                    outcomes,
+                                    bookmark: worker_log.position(),
+                                }
+                            });
                             let _ = reply.send(result);
                         }
                         Job::Close(reply) => {
@@ -244,7 +273,11 @@ impl Database {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            log,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Runs the statements in one transaction: all of them or none.
@@ -253,6 +286,15 @@ impl Database {
     ///
     /// See [`QueryError`].
     pub async fn query(&self, statements: Vec<Statement>) -> Result<Vec<Outcome>, QueryError> {
+        self.execute(statements).await.map(|a| a.outcomes)
+    }
+
+    /// Like [`Database::query`], with the bookmark of the state the batch saw.
+    ///
+    /// # Errors
+    ///
+    /// See [`QueryError`].
+    pub async fn execute(&self, statements: Vec<Statement>) -> Result<Answer, QueryError> {
         check_request(&statements)?;
         let (reply, answer) = oneshot::channel();
         self.jobs
@@ -272,7 +314,7 @@ impl Database {
     }
 }
 
-fn check_request(statements: &[Statement]) -> Result<(), QueryError> {
+pub(crate) fn check_request(statements: &[Statement]) -> Result<(), QueryError> {
     if statements.is_empty() || statements.len() > MAX_STATEMENTS {
         return Err(QueryError::Invalid(format!(
             "a batch has 1 to {MAX_STATEMENTS} statements"
@@ -293,24 +335,35 @@ fn check_request(statements: &[Statement]) -> Result<(), QueryError> {
     Ok(())
 }
 
-fn connect(path: &Path, limits: Limits, guard: &Arc<Guard>) -> rusqlite::Result<Connection> {
-    let mut connection = Connection::open_with_flags(
-        path,
+/// A connection with the engine's settings, authorizer and limits; `read_only` for a replica's
+/// file (rollback journal, never written through SQLite).
+pub(crate) fn connect(
+    path: &Path,
+    limits: Limits,
+    guard: &Arc<Guard>,
+    read_only: bool,
+) -> rusqlite::Result<Connection> {
+    let flags = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let mut connection = Connection::open_with_flags(path, flags)?;
+    if !read_only {
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        let page_size: i64 = connection.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let pages = limits.max_bytes / u64::try_from(page_size.max(512)).unwrap_or(4096);
+        connection.pragma_update(
+            None,
+            "max_page_count",
+            i64::try_from(pages.max(1)).unwrap_or(i64::MAX),
+        )?;
+    }
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.pragma_update(None, "trusted_schema", false)?;
-    let page_size: i64 = connection.pragma_query_value(None, "page_size", |r| r.get(0))?;
-    let pages = limits.max_bytes / u64::try_from(page_size.max(512)).unwrap_or(4096);
-    connection.pragma_update(
-        None,
-        "max_page_count",
-        i64::try_from(pages.max(1)).unwrap_or(i64::MAX),
-    )?;
     connection.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     connection.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
@@ -343,7 +396,7 @@ fn connect(path: &Path, limits: Limits, guard: &Arc<Guard>) -> rusqlite::Result<
     Ok(connection)
 }
 
-fn authorize(guard: &Guard, context: AuthContext<'_>) -> Authorization {
+pub(crate) fn authorize(guard: &Guard, context: AuthContext<'_>) -> Authorization {
     if guard.internal.load(Ordering::Relaxed) {
         return Authorization::Allow;
     }
@@ -393,7 +446,7 @@ fn authorize(guard: &Guard, context: AuthContext<'_>) -> Authorization {
 }
 
 /// Moves the WAL into the database file and empties it.
-fn checkpoint(connection: &Connection, guard: &Guard) -> Result<(), String> {
+pub(crate) fn checkpoint(connection: &Connection, guard: &Guard) -> Result<(), String> {
     guard.internal.store(true, Ordering::Relaxed);
     let busy = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         row.get::<_, i64>(0)
@@ -407,26 +460,58 @@ fn checkpoint(connection: &Connection, guard: &Guard) -> Result<(), String> {
 }
 
 /// Runs the worker's own statement, past the authorizer.
-fn internal(connection: &Connection, guard: &Guard, sql: &str) -> rusqlite::Result<()> {
+pub(crate) fn internal(connection: &Connection, guard: &Guard, sql: &str) -> rusqlite::Result<()> {
     guard.internal.store(true, Ordering::Relaxed);
     let result = connection.execute_batch(sql);
     guard.internal.store(false, Ordering::Relaxed);
     result
 }
 
-fn run(
+/// Where a batch runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The writer: one write transaction.
+    Primary,
+    /// A read replica: a read transaction; statements that are not read-only are refused before
+    /// anything runs ([`QueryError::ReadOnly`]).
+    Replica,
+}
+
+pub(crate) fn run(
     connection: &Connection,
     guard: &Guard,
     start: Instant,
     limits: Limits,
     statements: &[Statement],
+    mode: Mode,
 ) -> Result<Vec<Outcome>, QueryError> {
+    if mode == Mode::Replica {
+        for statement in statements {
+            // A statement the replica cannot compile (a table it has not received yet) or that
+            // writes goes to the primary.
+            let read_only = connection
+                .prepare(statement.sql.trim())
+                .is_ok_and(|s| s.readonly());
+            guard
+                .denied
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if !read_only {
+                return Err(QueryError::ReadOnly);
+            }
+        }
+    }
     let deadline = start.elapsed() + limits.max_duration;
     guard.deadline.store(
         u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
-    let result = internal(connection, guard, "BEGIN IMMEDIATE")
+    let begin = match mode {
+        Mode::Primary => "BEGIN IMMEDIATE",
+        Mode::Replica => "BEGIN",
+    };
+    let result = internal(connection, guard, begin)
         .map_err(|_| QueryError::Unavailable)
         .and_then(|()| {
             let mut budget = Budget {
@@ -437,7 +522,7 @@ fn run(
                 .iter()
                 .enumerate()
                 .map(|(index, statement)| {
-                    execute(connection, guard, index, statement, &mut budget)
+                    execute(connection, guard, index, statement, &mut budget, mode)
                         .map_err(|e| e.with_timeout(limits.max_duration))
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -517,6 +602,7 @@ fn execute(
     index: usize,
     statement: &Statement,
     budget: &mut Budget,
+    mode: Mode,
 ) -> Result<Outcome, QueryError> {
     let began = Instant::now();
     let sql = statement.sql.trim();
@@ -572,6 +658,7 @@ fn execute(
             },
             last_row_id: connection.last_insert_rowid(),
             duration_ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            served_by_primary: mode == Mode::Primary,
         },
     })
 }

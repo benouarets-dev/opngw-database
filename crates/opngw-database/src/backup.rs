@@ -14,8 +14,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::wal::{self, Position};
-
 /// Where backups go (S3 in production, memory in tests).
 #[async_trait::async_trait]
 pub trait ObjectStore: Send + Sync + std::fmt::Debug + 'static {
@@ -78,13 +76,14 @@ enum Upload {
     Segment { key: String, bytes: Vec<u8> },
 }
 
-/// Ships one database's WAL; lives in the database's worker thread.
+/// Ships one database's WAL; lives in the database's worker thread, which hands it every new
+/// generation and every committed segment ([`crate::log::Tracker`]).
 pub(crate) struct Shipper {
     id: Uuid,
     db: PathBuf,
+    /// "" until a snapshot of the current generation is queued.
     generation: String,
     sequence: u64,
-    position: Option<Position>,
     uploads: mpsc::UnboundedSender<Upload>,
 }
 
@@ -98,58 +97,36 @@ impl Shipper {
             db: db.to_path_buf(),
             generation: String::new(),
             sequence: 0,
-            position: None,
             uploads,
         }
     }
 
-    fn wal(&self) -> PathBuf {
-        crate::engine::files(&self.db)[1].clone()
+    /// Whether the current generation has no snapshot (copying it failed): the worker starts a
+    /// new generation at the next commit.
+    pub(crate) fn needs_generation(&self) -> bool {
+        self.generation.is_empty()
     }
 
-    /// Starts a new generation: checkpoints the WAL into the file (the worker owns the only
-    /// connection), copies the file aside and queues it as the snapshot.
-    pub(crate) fn new_generation(&mut self, checkpoint: impl FnOnce() -> Result<(), String>) {
-        if let Err(error) = checkpoint() {
-            tracing::warn!(database = %self.id, error, "checkpoint failed; keeping the generation");
-            return;
-        }
-        let generation = format!("{:013}", now_ms());
+    /// A new generation started (the WAL was just checkpointed into the file): copies the file
+    /// aside and queues it as the snapshot.
+    pub(crate) fn generation(&mut self, generation: u64) {
+        let generation = format!("{generation:013}");
         let file = self.db.with_extension(format!("snapshot-{generation}"));
+        self.generation.clear();
         if let Err(error) = std::fs::copy(&self.db, &file) {
             tracing::error!(database = %self.id, error = %error, "cannot copy the snapshot");
             return;
         }
         self.generation.clone_from(&generation);
         self.sequence = 0;
-        self.position = None;
         let _ = self.uploads.send(Upload::Snapshot { generation, file });
     }
 
-    /// Queues the WAL frames committed since the last call; starts a new generation when the
-    /// WAL is large.
-    pub(crate) fn after_commit(&mut self, checkpoint: impl FnOnce() -> Result<(), String>) {
+    /// Queues the WAL bytes of the next commit (the first one starts with the WAL header).
+    pub(crate) fn segment(&mut self, bytes: Vec<u8>) {
         if self.generation.is_empty() {
-            return self.new_generation(checkpoint);
+            return;
         }
-        // Only what was written since the last segment is read.
-        let begin = self.position.map_or(0, |p| p.offset);
-        let Ok(bytes) = read_from(&self.wal(), begin) else {
-            return;
-        };
-        let from = match self.position {
-            Some(p) => p,
-            None => match wal::start(&bytes) {
-                Some(p) => p,
-                None => return,
-            },
-        };
-        let Some(to) = bytes
-            .get(from.offset - begin..)
-            .and_then(|tail| wal::advance(&from, tail))
-        else {
-            return;
-        };
         let key = format!(
             "{}{}/wal/{:08}-{:013}",
             prefix(self.id),
@@ -157,26 +134,9 @@ impl Shipper {
             self.sequence,
             now_ms()
         );
-        let _ = self.uploads.send(Upload::Segment {
-            key,
-            bytes: bytes[..to.offset - begin].to_vec(),
-        });
+        let _ = self.uploads.send(Upload::Segment { key, bytes });
         self.sequence += 1;
-        self.position = Some(to);
-        if to.offset > WAL_LIMIT {
-            self.new_generation(checkpoint);
-        }
     }
-}
-
-/// The file from `offset` to its end.
-fn read_from(path: &Path, offset: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Uploads in order; retries until it succeeds (the queue keeps the order).
