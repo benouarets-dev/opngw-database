@@ -9,3 +9,60 @@
 *.pem
 *.key
 *.p12
+
+# --- added by devclean: OS files ---
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.directory
+*~
+.fuse_hidden*
+.nfs*
+
+# --- added by devclean: Editors and IDEs ---
+.idea/
+*.iml
+*.ipr
+*.iws
+*.swp
+*.swo
+*.sublime-workspace
+.history/
+.fleet/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# --- added by devclean: Secrets and local config ---
+.env
+.env.*
+!.env.sample
+!.env.template
+.envrc
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+.secrets/
+
+# --- added by devclean: Logs and temp files ---
+*.log
+*.tmp
+*.bak
+*.pid
+*.seed
+*.pid.lock
+
+# --- added by devclean: Rust ---
+**/*.rs.bk
+*.pdb
+mutants.out*/
